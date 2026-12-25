@@ -196,7 +196,7 @@ test('入力欄が受け取らなかった（ダイアログ中など）とき�
 // ---- ターンの途中の返答にだけブロックがある（Stop フックの差し戻しでターンが続いたとき） ----
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function stageStep(on: any, answer: string, copied: string[], filled: string[]) {
+function stageStep(on: any, answer: string, copied: string[], filled: string[], notices?: string[]) {
   on('turn.step', async function* (_$: unknown, e: { turnId: string; index: number }) {
     return { turnId: e.turnId, index: e.index, answer, toolUses: [] }
   })
@@ -212,7 +212,11 @@ function stageStep(on: any, answer: string, copied: string[], filled: string[]) 
 
     return { isFilled: true }
   })
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', ($: unknown, e: { text: string }) => {
+    notices?.push(e.text)
+
+    return { value: undefined }
+  })
 }
 
 async function step($: Parameters<Parameters<typeof test>[1]>[0], turnId: string, index: number): Promise<void> {
@@ -262,6 +266,49 @@ test('最後の返答にブロックがあれば、途中の返答より最後�
   expect(filled).toEqual(['! ls'])
 })
 
+test('同じターンで AskUserQuestion が開く前にクリップボードへ入れ、完了時に二重コピーしない', async ($, on) => {
+  const copied: string[] = []
+  const filled: string[] = []
+  const notices: string[] = []
+
+  stageStep(on, ASK, copied, filled, notices)
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('tool.call', { tool: 'AskUserQuestion' }, () => ({ result: { content: '回答しました', isError: false } }))
+
+  await $.turn.start({ text: '配備して', turnId: 't1' })
+  await step($, 't1', 0)
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [] })
+
+  expect(copied).toEqual([PLACED])
+  expect(filled).toEqual([])
+  expect(notices).toEqual([
+    '📋 実行するコマンドをクリップボードへ入れました（Cmd+V → Enter）: ! node scripts/deploy.js --apply',
+  ])
+
+  await $.turn.complete({ durationMs: 1, isAborted: false, reason: 'answer', answer: '確認ありがとうございます。', turnId: 't1' })
+
+  expect(copied).toEqual([PLACED])
+  expect(filled).toEqual([PLACED])
+})
+
+test('別ターンやサブエージェントの AskUserQuestion ではコピーしない', async ($, on) => {
+  const copied: string[] = []
+  const filled: string[] = []
+
+  stageStep(on, ASK, copied, filled)
+  on('turn.start', ($, e) => ({ turnId: e.turnId }))
+  on('tool.call', { tool: 'AskUserQuestion' }, () => ({ result: { content: 'ok', isError: false } }))
+
+  await $.turn.start({ text: '1つ目', turnId: 't1' })
+  await step($, 't1', 0)
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [], agentId: 'sub-1' })
+  await $.turn.start({ text: '2つ目', turnId: 't2' })
+  await $.tool.call({ tool: 'AskUserQuestion', questions: [] })
+
+  expect(copied).toEqual([])
+  expect(filled).toEqual([])
+})
+
 test('コマンドが無い返答とサブエージェントの返答ではコピーしない', async ($, on) => {
   const copied: string[] = []
 
@@ -302,8 +349,10 @@ test('コピーも入力欄も使えないときは知らせない', async ($, o
 
 const PLACED = '! node scripts/deploy.js --apply'
 
+type Seen = { copied?: string[]; box?: () => string; contexts?: (readonly string[] | undefined)[]; result?: object }
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function stageRun(on: any, ran: string[], sent: string[], filled = true, seen: { copied?: string[]; box?: () => string } = {}) {
+function stageRun(on: any, ran: string[], sent: string[], filled = true, seen: Seen = {}) {
   on('turn.complete', ($: unknown, e: { answer: string }) => ({ text: e.answer }))
   on('ui.copy', ($: unknown, e: { text: string }) => {
     seen.copied?.push(e.text)
@@ -319,14 +368,101 @@ function stageRun(on: any, ran: string[], sent: string[], filled = true, seen: {
   on('process.run', ($: unknown, e: { argv: string[] }) => {
     ran.push(e.argv.join(' '))
 
-    return { value: { exitCode: 0, stdout: 'applied=7\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return {
+      value: { exitCode: 0, stdout: 'applied=7\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false, ...seen.result },
+    }
   })
-  on('prompt.submit', ($: unknown, e: { text: string }) => {
+  on('prompt.submit', ($: unknown, e: { text: string; context?: readonly string[] }) => {
     sent.push(e.text)
+    seen.contexts?.push(e.context)
 
     return { text: e.text }
   })
 }
+
+const rows = (n: number, name = 'row') => Array.from({ length: n }, (_, i) => `${name}${i + 1}.`).join('\n')
+
+// 置いたコマンドを Enter で実行し、画面に出る文と、モデルだけに渡る文を返す
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function runOnce($: any, on: any, result: object) {
+  const sent: string[] = []
+  const contexts: (readonly string[] | undefined)[] = []
+
+  stageRun(on, [], sent, true, { contexts, result })
+  await $.turn.complete({ durationMs: 1, isAborted: false, reason: 'answer', answer: ASK, turnId: 't1' })
+  await $.prompt.submit({ text: PLACED })
+
+  return { shown: sent[0] ?? '', context: contexts[0] ?? [] }
+}
+
+const HEAD = '[MOD clip-command] ran: $ node scripts/deploy.js --apply\nexit '
+
+test('成功して出力が長いときは、画面には行数と末尾 4 行だけを出し、全文はモデルだけに渡す', async ($, on) => {
+  const { shown, context } = await runOnce($, on, { stdout: `${rows(230)}\n`, stderr: 'warn1.\n' })
+
+  expect(shown).toBe(
+    `${HEAD}0 · 0s · cwd /work\noutput: stdout 230 lines, stderr 1 lines (full text attached for the model only)\n` +
+      '```last 4 lines of stdout\nrow227.\nrow228.\nrow229.\nrow230.\n```',
+  )
+  // 印で始まる全文が 1 つだけ付く（印は、利用者の発言と数えるフックが見分けるのに使う）
+  expect(context.length).toBe(1)
+  expect(context[0]).toStartWith(`${HEAD}0 · 0s · cwd /work\n`)
+  expect(context[0]).toContain(rows(230))
+  expect(context[0]).toContain('warn1.')
+})
+
+test('失敗して出力が長いときは、stderr の末尾 8 行を画面に残す', async ($, on) => {
+  const { shown, context } = await runOnce($, on, { exitCode: 1, stdout: rows(20), stderr: rows(20, 'err') })
+
+  expect(shown).toStartWith(`${HEAD}1 · `)
+  expect(shown).toContain(`\`\`\`last 8 lines of stderr\n${rows(20, 'err').split('\n').slice(-8).join('\n')}\n\`\`\``)
+  expect(shown).not.toContain('err12.')
+  expect(shown).not.toContain('row')
+  expect(context[0]).toContain('err1.')
+  expect(context[0]).toContain('row1.')
+})
+
+test('失敗して stderr が空なら、stdout の末尾を画面に残す', async ($, on) => {
+  const { shown } = await runOnce($, on, { exitCode: 1, stdout: rows(20) })
+
+  expect(shown).toContain('last 8 lines of stdout\nrow13.')
+})
+
+test('合計 8 行・800 字までは全部を画面に出し、モデルだけの文は足さない', async ($, on) => {
+  const { shown, context } = await runOnce($, on, { stdout: rows(5), stderr: rows(3, 'err') })
+
+  expect(shown).toContain(`\`\`\`stdout\n${rows(5)}\n\`\`\``)
+  expect(shown).toContain(`\`\`\`stderr\n${rows(3, 'err')}\n\`\`\``)
+  expect(context.length).toBe(0)
+})
+
+test('合計 9 行なら短くする', async ($, on) => {
+  const { shown, context } = await runOnce($, on, { stdout: rows(5), stderr: rows(4, 'err') })
+
+  expect(shown).toContain('output: stdout 5 lines, stderr 4 lines')
+  expect(context.length).toBe(1)
+})
+
+test('800 字は全部出す', async ($, on) => {
+  const { shown, context } = await runOnce($, on, { stdout: 'x'.repeat(800) })
+
+  expect(shown).toContain('x'.repeat(800))
+  expect(context.length).toBe(0)
+})
+
+test('1 行でも 801 字なら短くし、画面には終わりの 800 字までを出す', async ($, on) => {
+  const { shown, context } = await runOnce($, on, { stdout: `A${'x'.repeat(799)}Z` })
+
+  expect(shown).not.toContain('A')
+  expect(shown).toContain(`…${'x'.repeat(799)}Z`)
+  expect(context[0]).toContain(`A${'x'.repeat(799)}Z`)
+})
+
+test('4 MiB で切れた印は画面の文にも入れる', async ($, on) => {
+  const { shown } = await runOnce($, on, { stdout: rows(20), isStdoutTruncated: true })
+
+  expect(shown).toContain('stdout 20 lines (truncated at 4 MiB), stderr 0 lines')
+})
 
 test('置いたコマンドそのものが Enter で来たら実行し、結果を送信文にする', async ($, on) => {
   const ran: string[] = []

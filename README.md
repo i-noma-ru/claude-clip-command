@@ -20,12 +20,12 @@ Not for you if you are on Windows (untested), run Claude non-interactively (`cla
 
 Before: a reply ends with a code block starting with `! `. You select the text, copy it, paste it into the input and press Enter.
 
-After: a toast reads `⌨️ 実行するコマンドを入力欄に置きました（Enter で実行）: …` and the same text is already in the input. Press Enter and the plugin runs it; the submitted text is replaced with `[MOD clip-command] ran: $ …` followed by the exit code, seconds, stdout and stderr, so the model reads the output. If you were typing something, the toast reads `📋 実行するコマンドをクリップボードへ入れました（Cmd+V → Enter）: …` instead and your draft is left alone.
+After: a toast reads `⌨️ 実行するコマンドを入力欄に置きました（Enter で実行）: …` and the same text is already in the input. Press Enter and the plugin runs it; the submitted text is replaced with `[MOD clip-command] ran: $ …` followed by the exit code, seconds, stdout and stderr, so the model reads the output. Long output is shortened on screen to line counts and the last few lines, while the model still gets the full text. If you were typing something, the toast reads `📋 実行するコマンドをクリップボードへ入れました（Cmd+V → Enter）: …` instead and your draft is left alone.
 
 ## Requirements
 
 - Built on Claude Code's plugin hooks ("mods") API, which is in early access and may change between versions.
-- Developed and tested with Claude Code 2.1.287 to 2.1.289 on macOS.
+- Developed and tested with Claude Code 2.1.287 to 2.1.289 on macOS. The shortened display of long output was checked with 2.1.358.
 - **Windows is untested.** The plugin falls back to sending the text as a normal message when it cannot start a shell.
 
 ## Install
@@ -52,6 +52,7 @@ At the end of each turn the plugin looks for the first fenced code block whose b
 - It copies the text to the clipboard.
 - If the prompt input is empty, it also places the text there as a draft. Text you are typing is never overwritten.
 - A toast tells you which of the two happened.
+- If Claude opens a multiple-choice question (`AskUserQuestion`) in the same turn right after writing the command, the turn has not ended yet, so the command is copied to the clipboard before the question appears.
 
 Blocks with a non-shell language tag (for example `diff`), multi-line slash blocks, and paths such as `/tmp/x` are ignored.
 
@@ -72,6 +73,7 @@ Text placed by `prompt.fill` is plain text; Claude Code does not switch to shell
 - **Only when** the submitted text is exactly the `! ` command the plugin placed in the input, **and** the submit came from the user pressing Enter in the prompt input.
 - It runs `$SHELL -lc "<command without the leading ! >"` in the session's working directory, with a 10-minute timeout.
 - The submitted text is replaced with the result (`[MOD clip-command] ran: $ …`, exit code, seconds, stdout, stderr), so the model reads the output.
+- When stdout and stderr together are longer than 8 lines or 800 characters, the output on screen is cut to the line counts and the last lines: 4 lines of stdout if the command succeeded, or 8 lines of stderr if it failed (the other stream if that one is empty), up to 800 characters. The full text goes to the model with the same submit and is not shown on screen. Above about 100,000 characters, Claude Code may pass only the beginning of it to the model.
 - The same text is never run twice. Anything you paste or type yourself, slash commands, and submits from other sources go through unchanged.
 
 **Security note:** the command text is written by the model. The plugin never runs anything on its own; it runs the command only after you see it in the input and press Enter. Read the command before pressing Enter, the same as you would before pasting a command into a terminal. If you do not want this behaviour, do not install this plugin, or clear the input instead of pressing Enter.
@@ -80,13 +82,13 @@ Text placed by `prompt.fill` is plain text; Claude Code does not switch to shell
 
 This section lists everything the plugin touches, for review. Nothing leaves the machine, and the plugin never calls the model.
 
-**What it reads:** the text of the reply that just finished (`turn.complete`), to find a code block starting with `! `; the current text of the prompt input, to check that it is empty; the text of a submitted prompt and where the submit came from; and the environment variable `SHELL`.
+**What it reads:** the text of the reply that just finished (`turn.complete`) and of the replies along the way in the same turn (`turn.step`), to find a code block starting with `! `; the current text of the prompt input, to check that it is empty; the text of a submitted prompt and where the submit came from; and the environment variable `SHELL`.
 
 **What it writes:** the found command to the system clipboard (through Claude Code's `$.ui.copy`), and the same command into the prompt input, only when the input is empty (`$.prompt.fill`). Both are visible to you before anything else happens.
 
 **What it runs:** `$SHELL -lc "<the command without the leading ! >"` in the session's working directory, with a 10-minute timeout. This happens only when the submitted text is exactly the command the plugin placed in the input and the submit came from you pressing Enter in the prompt input. The same text is never run twice. The command text comes from the model's reply, so read it before pressing Enter.
 
-**What it submits:** when it runs a command, it replaces the text you submitted with the result, so the model reads the output instead of the command. The replacement is: a heading `[MOD clip-command] ran: $ <command>`, the exit code, seconds, and working directory, then stdout and stderr in fenced blocks (each truncated at 4 MiB). Nothing else is ever submitted or added to a prompt.
+**What it submits:** when it runs a command, it replaces the text you submitted with the result, so the model reads the output instead of the command. The replacement is: a heading `[MOD clip-command] ran: $ <command>`, the exit code, seconds, and working directory, then stdout and stderr in fenced blocks (each truncated at 4 MiB). For long output, the visible replacement has the heading, the exit code, seconds, and working directory, then only the line counts and the last lines; the full result is attached to the same submit as context (read by the model, not shown on screen). Nothing else is ever submitted or added to a prompt.
 
 ## Tests
 

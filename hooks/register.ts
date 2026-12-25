@@ -1,7 +1,7 @@
 import type { Register } from 'claude-code'
 
 import { findUserCommand } from './find'
-import { formatRun } from './run'
+import { splitRun } from './run'
 
 export const register: Register = on => {
   // クリップボードへ最後に入れたコマンド。同じ文では上書きしない（利用者が別の物をコピーしたあとに壊さないため）。
@@ -14,6 +14,15 @@ export const register: Register = on => {
   // Stop フック（番犬）の差し戻しでターンが続くと、ブロックを書いた返答は「最後の返答」でなくなるので、ここで覚えておく
   let stepCommand = ''
   let stepTurn = ''
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      stepCommand = ''
+      stepTurn = ''
+    }
+
+    return next(e)
+  })
 
   on('turn.step', async function* ($, e, next) {
     const result = yield* next(e)
@@ -33,6 +42,29 @@ export const register: Register = on => {
     }
 
     return result
+  })
+
+  // AskUserQuestion のダイアログ表示中はまだ turn.complete が走らないため、
+  // 同じターンの直前の返答にコマンドがあれば質問を開く前にクリップボードへ入れる（2026-12-20）
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    if (e.agentId === undefined && stepCommand !== '' && stepCommand !== last) {
+      try {
+        const isCopied = (await $.ui.copy({ text: stepCommand })).isCopied
+
+        if (isCopied) {
+          last = stepCommand
+
+          const first = stepCommand.split('\n')[0] ?? ''
+          const shown = first.length > 60 ? `${first.slice(0, 60)}…` : first
+
+          $.ui.toast(`📋 実行するコマンドをクリップボードへ入れました（Cmd+V → Enter）: ${shown}`, { timeoutMs: 8000 })
+        }
+      } catch {
+        // コピーの故障で質問の表示を止めない
+      }
+    }
+
+    return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
@@ -125,7 +157,10 @@ export const register: Register = on => {
 
       $.ui.toast(`⌨️ 実行しました（終了コード ${ran.exitCode}・${seconds} 秒）`, { timeoutMs: 8000 })
 
-      return next({ ...e, text: formatRun(command, ran, seconds, cwd) })
+      // 長い出力は画面に要点だけを出し、全文は context（モデルだけが読み、画面に出ない）で渡す（2026-12-26）
+      const { text: shown, hidden } = splitRun(command, ran, seconds, cwd)
+
+      return next({ ...e, text: shown, ...(hidden === undefined ? {} : { context: [...(e.context ?? []), hidden] }) })
     } catch (error) {
       // シェルが無い（Windows など）・起動に失敗したときは、そのまま文として通す
       $.ui.toast(`⚠️ 実行できなかったので文として送ります: ${error instanceof Error ? error.message : String(error)}`, {
